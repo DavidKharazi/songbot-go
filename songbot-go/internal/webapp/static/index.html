@@ -70,7 +70,12 @@
   /* Перетаскивание пальцем: аккорд не прокручивает страницу, пока его тянут. */
   #sheet.editing { user-select: none; -webkit-user-select: none; }
   #sheet.editing .c.m { display: inline-block; touch-action: none; }
-  #sheet .c.dragging { opacity: .3; }
+  #sheet .c.dragging { opacity: .25; }
+  #sheet .free { position: absolute; z-index: 1; }
+  #sheet.editing .sel { z-index: 2; }
+  #bar { z-index: 4; }
+  #sheet { min-height: calc(100dvh - 60px); }
+  #ghost { z-index: 3; }
   #ghost { position: absolute; pointer-events: none; font-weight: 700; color: var(--bg);
     background: var(--chord); border-radius: 3px; box-shadow: 0 2px 8px rgba(0,0,0,.3); }
   #editbar { display: none; }
@@ -185,7 +190,8 @@
 
 <script>
 (() => {
-  const tg = window.Telegram && window.Telegram.WebApp;
+  const app = window.Telegram?.WebApp;
+  const tg = app && app.platform !== 'unknown' ? app : null;
   const $ = (id) => document.getElementById(id);
 
   // Настройки читателя (размер шрифта и т.п.) — только удобство, без них всё работает.
@@ -350,6 +356,7 @@
   }
 
   function render(d, sent = {}) {
+    if (drag) endDrag({pointerId: drag.pointer}, true);
     state.lines = d.lines;
     // Правки, которые сервер не смог применить (введён не аккорд), убираем.
     if (d.bad && d.bad.length) {
@@ -441,7 +448,8 @@
       el.dataset.rd = rd;
       const dx = (e.d || 0) - rd + (e.fx || 0);
       // transform не действует на строчные элементы — делаем аккорд inline-block
-      if (dx || e.fy) {
+      if (e.free) positionFree(el, e.free, g);
+      else if (dx || e.fy) {
         el.style.display = "inline-block";
         el.style.transform = `translate(calc(var(--cw) * ${dx}), calc(var(--lh) * ${e.fy || 0}))`;
       }
@@ -485,10 +493,11 @@
     if (Array.isArray(v)) return { d: v[0], line: v[1] };
     return Object.assign({ d: 0 }, v || {});
   }
-  function setEdit(id, e, defer) {
+  function setEdit(id, e, defer, localOnly = false) {
     const mv = loadMoves(state.title);
     mv.rev = state.rev;
     const clean = {};
+    if (e.free) clean.free = e.free;
     if (e.d) clean.d = e.d;
     if (e.line !== undefined && e.line >= 0 && (id.startsWith("-1.") || e.line !== parseInt(id, 10))) clean.line = e.line;
     if (Math.abs(e.fx || 0) > 0.01) clean.fx = +e.fx.toFixed(3);
@@ -499,6 +508,7 @@
     if (id.startsWith("-1.") && clean.d === undefined) clean.d = 0;
     if (Object.keys(clean).length) mv.m[id] = clean; else delete mv.m[id];
     saveMoves(state.title, mv);
+    if (localOnly) return;
     clearTimeout(deferTimer);
     // Стрелки: запрос к серверу — после паузы, которая дольше задержки перед повторами
     // при удержании, чтобы ответ не перерисовал страницу посреди движения.
@@ -520,8 +530,8 @@
     let t;
     if (state.notice) { t = state.notice; state.notice = ""; }
     else if (state.placing) t = `Нажмите, куда поставить ${state.placing}`;
-    else if (state.sel) t = "Перетащите пальцем, стрелки — тонкая подстройка";
-    else t = "Перетащите аккорд пальцем или нажмите на него, чтобы изменить";
+    else if (state.sel) t = "Тяните в любое место листа. У края лист прокрутится.";
+    else t = "Перетащите аккорд мышью или пальцем. Для изменения нажмите на него.";
     $("edithint").textContent = t;
     for (const id of ["left", "right", "change", "del"]) $(id).disabled = !state.sel;
   }
@@ -589,16 +599,22 @@
     ghost.style.lineHeight = t.g.lineH + "px";
   }
 
-  // Сохранить аккорд id в точке t (из placeAt), сохранив его текст и прочие правки.
-  function saveAt(id, oc, t) {
-    const ln = state.lines[t.row];
-    const e = getEdit(id);
-    e.d = ln.o + t.col - oc;
-    e.line = ln.s;
-    e.fx = t.fx;
-    e.fy = t.fy;
-    e.o = Date.now(); // перетащенный последним получает место, если аккорды налезают
-    setEdit(id, e);
+  // Свободная позиция привязана к фрагменту исходной строки, а не к экрану.
+  function positionFree(el, free, g) {
+    let row = state.lines.findIndex(l => l.s === free.src);
+    if (row < 0) return;
+    for (let i = row + 1; i < state.lines.length; i++) {
+      const l = state.lines[i];
+      if (l.s === free.src && l.o <= free.col && l.o >= state.lines[row].o) row = i;
+    }
+    if (!el.classList.contains('free')) {
+      el.before(document.createTextNode(' '.repeat(Array.from(el.textContent).length)));
+      el.classList.add('free');
+    }
+    el.style.transform = '';
+    const max = state.wrap ? columns() - Array.from(el.textContent).length : Infinity;
+    el.style.left = g.padL + Math.max(0, Math.min(max, free.col - state.lines[row].o)) * g.charW + 'px';
+    el.style.top = g.padT + (row + free.dy) * g.lineH + 'px';
   }
 
   // ---------- Перетаскивание пальцем (с точностью до пикселя) ----------
@@ -608,7 +624,12 @@
   // закрывает и аккорд, и место, куда он встанет.
   const LIFT = 46;
   function dragTarget() {
-    return placeAt(drag.x - drag.gx, drag.y - drag.gy - (drag.started ? drag.lift : 0));
+    const g = geometry(), sheet = $('sheet');
+    const width = Array.from(drag.text).length * g.charW;
+    const x = Math.max(0, Math.min(sheet.scrollWidth - g.padL - width - (state.wrap ? g.padL : 0), drag.x - drag.gx - g.rect.left - g.padL + g.scrollL));
+    const y = Math.max(0, Math.min(sheet.offsetHeight - g.padT - $('bar').offsetHeight - g.lineH, drag.y - drag.gy - drag.lift - g.rect.top - g.padT));
+    const row = Math.min(state.lines.length - 1, Math.floor(y / g.lineH));
+    return {row, col: x / g.charW, fy: y / g.lineH - row, fx: 0, g};
   }
   // У верхнего и нижнего края экрана страница сама прокручивается.
   function edgeScroll() {
@@ -619,7 +640,11 @@
       let dy = 0;
       if (drag.y < 70) dy = -10;
       else if (drag.y > barTop - 50) dy = 10;
-      if (dy) { window.scrollBy(0, dy); showGhost(dragTarget(), drag.text); }
+      if (dy) window.scrollBy(0, dy);
+      const sheet = $('sheet');
+      if (drag.x < 36) sheet.scrollLeft -= 8;
+      else if (drag.x > innerWidth - 36) sheet.scrollLeft += 8;
+      showGhost(dragTarget(), drag.text);
     }, 30);
   }
 
@@ -639,7 +664,7 @@
   }
 
   $("sheet").addEventListener("pointerdown", (e) => {
-    if (!state.editing) return;
+    if (!state.editing || drag || !e.isPrimary || e.button !== 0) return;
     // Ставим новый аккорд: нажатие на экран выбирает место.
     if (state.placing) {
       e.preventDefault();
@@ -663,7 +688,7 @@
     e.preventDefault();
     const r = span.getBoundingClientRect();
     drag = {
-      el: span, id: span.dataset.id, oc: parseInt(span.dataset.oc, 10), text: span.textContent,
+      pointer: e.pointerId, el: span, id: span.dataset.id, oc: parseInt(span.dataset.oc, 10), text: span.textContent,
       x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, started: false,
       // где внутри аккорда взялись пальцем — чтобы он не прыгал под пальцем
       // (r — с учётом зоны касания, поэтому берём положение самого текста аккорда)
@@ -682,7 +707,7 @@
   $("sheet").addEventListener("touchmove", (e) => { if (drag) e.preventDefault(); }, { passive: false });
 
   $("sheet").addEventListener("pointermove", (e) => {
-    if (!drag) return;
+    if (!drag || drag.pointer !== e.pointerId) return;
     drag.x = e.clientX; drag.y = e.clientY;
     if (!drag.started) {
       if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 6) return;
@@ -693,13 +718,11 @@
       edgeScroll();
     }
     const t = dragTarget();
-    if (t && drag.target && (t.row !== drag.target.row || t.col !== drag.target.col)) haptic();
-    drag.target = t;
     showGhost(t, drag.text);
   });
 
   function endDrag(e, cancel) {
-    if (!drag) return;
+    if (!drag || drag.pointer !== e.pointerId) return;
     const d = drag;
     clearInterval(edgeTimer);
     if (!d.started) {           // просто нажали — выбрать аккорд
@@ -715,18 +738,31 @@
       d.el.classList.remove("dragging");
       return;
     }
-    // Копия аккорда остаётся на новом месте, пока сервер не пришлёт обновлённый текст
-    // (перерисовка уберёт её) — без прыжка аккорда назад при медленной сети.
-    showGhost(t, d.text);
-    saveAt(d.id, d.oc, t);
+    showGhost(null);
+    d.el.classList.remove('dragging');
+    const ln = state.lines[t.row];
+    const edit = getEdit(d.id);
+    edit.free = {src: ln.s, col: ln.o + t.col, dy: t.fy};
+    positionFree(d.el, edit.free, t.g);
+    setEdit(d.id, edit, false, true);
   }
   $("sheet").addEventListener("pointerup", (e) => endDrag(e, false));
   $("sheet").addEventListener("pointercancel", (e) => endDrag(e, true));
+
+  $('sheet').addEventListener('lostpointercapture', e => endDrag(e, true));
 
   // ---------- Стрелки: тонкая подстройка на четверть буквы ----------
   function nudge(delta) {
     if (!state.sel) return;
     const e = getEdit(state.sel);
+    if (e.free) {
+      const el = document.querySelector(`#sheet .c[data-id="${state.sel}"]`);
+      if (!el) return;
+      e.free.col = Math.max(0, e.free.col + delta);
+      positionFree(el, e.free, geometry());
+      setEdit(state.sel, e, false, true);
+      return;
+    }
     let fx = (e.fx || 0) + delta;
     let d = e.d || 0;
     while (fx > 0.5) { fx -= 1; d += 1; }
@@ -880,6 +916,7 @@
   // ---------- Старт ----------
   const p = new URLSearchParams(location.search);
   const title = p.get("title");
+  if (title && p.get('edit') === '1') state.editing = true;
   if (title) openSong(title, parseInt(p.get("shift") || "0", 10) || 0, false);
   else showList().catch(() => showError("Не удалось загрузить список песен."));
 })();
